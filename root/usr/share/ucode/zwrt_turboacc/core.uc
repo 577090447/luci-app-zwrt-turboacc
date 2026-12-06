@@ -1115,6 +1115,34 @@ export function build_conflicts(features, st, cfg, env) {
 	return list;
 }
 
+export function build_summary() {
+	let c = uci.cursor();
+	let features = detect();
+	let nft_info = inspect_nftables();
+	let env = detect_environment(nft_info, c);
+	let cfg = read_settings(c);
+	let st = status(nft_info);
+	let conflicts = build_conflicts(features, st, cfg, env);
+
+	return {
+		version: VERSION,
+		ts: time(),
+		features: features,
+		status: st,
+		config: cfg,
+		presets: PRESETS,
+		environment: env,
+		conflicts: conflicts,
+		diagnostics: {
+			fw4_caps: fw4_caps(),
+			nft_tables: nft_info.tables,
+			flowtable_present: nft_info.flowtable_present,
+			hw_offload_flag: nft_info.hw_offload_flag,
+			flowtable_devices: nft_info.flowtable_devices
+		}
+	};
+}
+
 export function validate_and_apply_config(patch) {
 	if (type(patch) != 'object')
 		return { ok: false, error: '配置对象格式无效' };
@@ -1259,32 +1287,4 @@ export function apply_preset_by_id(id) {
 	}
 
 	return validate_and_apply_config(patch);
-}
-
-export function build_summary() {
-	let c = uci.cursor();
-	let features = detect();
-	let nft_info = inspect_nftables();
-	let env = detect_environment(nft_info, c);
-	let cfg = read_settings(c);
-	let st = status(nft_info);
-	let conflicts = build_conflicts(features, st, cfg, env);
-
-	return {
-		version: VERSION,
-		ts: time(),
-		features: features,
-		status: st,
-		config: cfg,
-		presets: PRESETS,
-		environment: env,
-		conflicts: conflicts,
-		diagnostics: {
-			fw4_caps: fw4_caps(),
-			nft_tables: nft_info.tables,
-			flowtable_present: nft_info.flowtable_present,
-			hw_offload_flag: nft_info.hw_offload_flag,
-			flowtable_devices: nft_info.flowtable_devices
-		}
-	};
 }
