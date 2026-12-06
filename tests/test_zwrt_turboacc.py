@@ -80,11 +80,12 @@ class PackageContractTests(unittest.TestCase):
 class UcodeCoreTests(unittest.TestCase):
     def run_core_harness(self, sys_root: Path, initial_store: dict, body: str):
         core_src = (REPO / "root/usr/share/ucode/zwrt_turboacc/core.uc").read_text(encoding="utf-8")
-        core_src = re.sub(r"^import \* as uci from 'uci';$", "", core_src, flags=re.M)
+        core_src = re.sub(r"^import \* as (fs|uci) from '(fs|uci)';$", "", core_src, flags=re.M)
         core_src = re.sub(r"^export ", "", core_src, flags=re.M)
         core_src = core_src.replace("system(", "sim_system(")
 
         harness = r'''
+import * as fs from 'fs';
 let store = __STORE__;
 let commands = [];
 let commits = [];
