@@ -1,0 +1,13 @@
+{
+	"admin/network/zwrt-turboacc": {
+		"title": "TurboACC 加速",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "zwrt-turboacc/overview"
+		},
+		"depends": {
+			"acl": [ "luci-app-zwrt-turboacc" ]
+		}
+	}
+}

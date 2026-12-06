@@ -1,0 +1,302 @@
+"""Regression test suite for AA9skillz-BN/luci-app-zwrt-turboacc."""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[1]
+NODE = shutil.which("node")
+UCODE = os.environ.get("UCODE_TEST_BIN") or shutil.which("ucode")
+UCODE_LIB_DIR = os.environ.get("UCODE_LIB_DIR")
+
+
+def write_lf(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+    return path
+
+
+class PackageContractTests(unittest.TestCase):
+    def test_shell_scripts_pass_sh_n(self):
+        for rel in ("root/etc/init.d/turboacc", "root/etc/uci-defaults/90-zwrt-turboacc"):
+            p = REPO / rel
+            res = subprocess.run(["sh", "-n", str(p)], text=True, capture_output=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_manifests_and_self_contained_makefile(self):
+        menu = json.loads((REPO / "root/usr/share/luci/menu.d/luci-app-zwrt-turboacc.json").read_text(encoding="utf-8"))
+        self.assertIn("admin/network/zwrt-turboacc", menu)
+        self.assertEqual(menu["admin/network/zwrt-turboacc"]["action"]["path"], "zwrt-turboacc/overview")
+
+        acl = json.loads((REPO / "root/usr/share/rpcd/acl.d/luci-app-zwrt-turboacc.json").read_text(encoding="utf-8"))
+        entry = acl["luci-app-zwrt-turboacc"]
+        for m in ("summary", "getSystemFeatures", "getStatus"):
+            self.assertIn(m, entry["read"]["ubus"]["luci.zwrt_turboacc"])
+        for m in ("apply_config", "apply_preset", "reload_rules", "reset_defaults"):
+            self.assertIn(m, entry["write"]["ubus"]["luci.zwrt_turboacc"])
+        self.assertIn("getStatus", entry["read"]["ubus"]["luci.turboacc"])
+
+        mk = (REPO / "Makefile").read_text(encoding="utf-8")
+        for needle in (
+            "PKG_NAME:=luci-app-zwrt-turboacc",
+            "PKGARCH:=all",
+            "CONFLICTS:=luci-app-turboacc",
+            "+rpcd-mod-ucode",
+            "+nftables-json",
+            "zwrt_turboacc/core.uc",
+            "zwrt_turboacc/main.uc",
+            "zwrt-turboacc.uc",
+            "90-zwrt-turboacc",
+            "overview.js",
+            "overview.css",
+        ):
+            self.assertIn(needle, mk)
+        self.assertNotIn("feeds/luci/luci.mk", mk)
+
+    def test_frontend_css_and_js_behavioral_suite(self):
+        js_path = REPO / "htdocs/luci-static/resources/view/zwrt-turboacc/overview.js"
+        css_path = REPO / "htdocs/luci-static/resources/view/zwrt-turboacc/overview.css"
+        css_text = css_path.read_text(encoding="utf-8")
+        self.assertNotIn("backdrop-filter", css_text)
+        self.assertNotIn("#333", css_text)
+        self.assertNotIn("#e6e6e6", css_text)
+        self.assertIn(".zta-page", css_text)
+        self.assertIn("background-repeat: no-repeat;", css_text)
+        self.assertIn("white-space: nowrap;", css_text)
+
+        if NODE:
+            syn = subprocess.run([NODE, "--check", str(js_path)], text=True, capture_output=True)
+            self.assertEqual(syn.returncode, 0, syn.stderr)
+            beh = subprocess.run([NODE, str(REPO / "tests/turboacc-ui-test.js"), str(js_path)], text=True, capture_output=True)
+            self.assertEqual(beh.returncode, 0, beh.stdout + beh.stderr)
+            self.assertIn("passed", beh.stdout)
+
+
+@unittest.skipUnless(UCODE, "ucode runtime required (installed by CI)")
+class UcodeCoreTests(unittest.TestCase):
+    def run_core_harness(self, sys_root: Path, initial_store: dict, body: str):
+        core_src = (REPO / "root/usr/share/ucode/zwrt_turboacc/core.uc").read_text(encoding="utf-8")
+        core_src = re.sub(r"^import \* as uci from 'uci';$", "", core_src, flags=re.M)
+        core_src = re.sub(r"^export ", "", core_src, flags=re.M)
+        core_src = core_src.replace("system(", "sim_system(")
+
+        harness = r'''
+let store = __STORE__;
+let commands = [];
+let commits = [];
+const mock_cursor = {
+	get: function(c, s, k) {
+		if (store[c] == null || store[c][s] == null) return null;
+		return k == null ? store[c][s] : store[c][s][k];
+	},
+	set: function(c, s, k, v) {
+		store[c] ??= {};
+		store[c][s] ??= {};
+		store[c][s][k] = v;
+		return true;
+	},
+	delete: function(c, s, k) {
+		if (store[c] == null) return true;
+		if (k == null) delete store[c][s];
+		else if (store[c][s] != null) delete store[c][s][k];
+		return true;
+	},
+	foreach: function(c, t, fn) {
+		if (store[c] == null) return;
+		for (let s in store[c]) {
+			if (store[c][s]['.type'] == t)
+				fn({ ...store[c][s], '.name': s });
+		}
+	},
+	commit: function(c) { push(commits, c); return true; },
+	load: function(c) { return true; },
+	add: function(c, t) { store[c] ??= {}; store[c].newsec = { '.type': t }; return 'newsec'; },
+	rename: function(c, s, n) { store[c][n] = store[c][s]; delete store[c][s]; }
+};
+const uci = { cursor: function() { return mock_cursor; } };
+function sim_system(cmd) {
+	push(commands, cmd);
+	if (cmd == 'modprobe tcp_bbr 2>/dev/null') {
+		fs.writefile(getenv('ZWRT_TA_SYS_ROOT') + '/proc/sys/net/ipv4/tcp_available_congestion_control', 'reno cubic bbr\n');
+	}
+	return 0;
+}
+'''.replace("__STORE__", json.dumps(initial_store))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = write_lf(Path(tmp) / "run.uc", harness + "\n" + core_src + "\n" + body)
+            cmd = [UCODE]
+            if UCODE_LIB_DIR:
+                cmd += ["-L", f"{UCODE_LIB_DIR}/*.so"]
+            cmd.append(str(runner))
+            env = os.environ.copy()
+            env["ZWRT_TA_SYS_ROOT"] = sys_root.as_posix()
+            res = subprocess.run(cmd, text=True, capture_output=True, env=env)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            return res.stdout
+
+    def make_immortalwrt_sysroot(self, root: Path):
+        write_lf(root / "proc/sys/kernel/osrelease", "6.18.60\n")
+        write_lf(root / "etc/openwrt_release", "DISTRIB_TARGET='mediatek/filogic'\nDISTRIB_ARCH='aarch64_cortex-a53'\nDISTRIB_RELEASE='SNAPSHOT'\n")
+        write_lf(root / "tmp/sysinfo/model", "AirPi AP3000M\n")
+        write_lf(root / "tmp/sysinfo/board_name", "airpi,ap3000m\n")
+        (root / "proc/device-tree").mkdir(parents=True, exist_ok=True)
+        (root / "proc/device-tree/compatible").write_bytes(b"airpi,ap3000m\x00mediatek,mt7981\x00")
+        write_lf(root / "usr/share/ucode/fw4.uc", '''
+fullcone: [ "bool", "0" ],
+fullcone6: [ "bool", "0" ],
+flow_offloading: [ "bool", "0" ],
+flow_offloading_hw: [ "bool", "0" ],
+''')
+        write_lf(root / "usr/sbin/nft", "nft\n")
+        write_lf(root / "var/run/fw4.state", "1\n")
+        write_lf(root / "lib/modules/6.18.60/nft_fullcone.ko", "ko\n")
+        write_lf(root / "lib/modules/6.18.60/tcp_bbr.ko", "ko\n")
+        write_lf(root / "proc/sys/net/ipv4/tcp_available_congestion_control", "reno cubic\n")
+        write_lf(root / "proc/sys/net/ipv4/tcp_congestion_control", "cubic\n")
+        write_lf(root / "proc/sys/net/netfilter/nf_conntrack_count", "120\n")
+        write_lf(root / "proc/sys/net/netfilter/nf_conntrack_max", "65536\n")
+        write_lf(root / "sys/module/mt7915e/parameters/wed_enable", "N\n")
+        write_lf(root / "etc/modules.d/mt7915e", "mt7915e wed_enable=N\n")
+        write_lf(root / "etc/init.d/packet_steering", "#!/bin/sh\n")
+        write_lf(root / "usr/libexec/network/packet-steering.uc", "ok\n")
+        (root / "sys/class/net/openbox-tun").mkdir(parents=True, exist_ok=True)
+        write_lf(root / "tmp/zwrt-ta-mock-flowtables", '''
+table inet fw4 {
+	flowtable ft {
+		hook ingress priority filter
+		devices = { "eth0", "eth1", "eth2", "phy1-ap0" }
+		counter
+	}
+}
+''')
+        write_lf(root / "tmp/zwrt-ta-mock-tables", "table inet fw4\ntable inet openbox\ntable inet sing-box\n")
+        write_lf(root / "tmp/zwrt-ta-mock-nat", 'meta nfproto ipv4 fullcone comment "!fw4"\n')
+
+    def test_immortalwrt_fw4_nftables_truth_proxy_conflict_wed_and_presets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp)
+            self.make_immortalwrt_sysroot(sys_root)
+            store = {
+                "turboacc": {
+                    "config": {
+                        "zwrt_import_firewall": "1",
+                        "fastpath": "flow_offloading",
+                        "fastpath_fo_hw": "1",
+                        "fullcone": "1",
+                        "tcpcca": "bbr"
+                    }
+                },
+                "firewall": {
+                    "@defaults[0]": { "flow_offloading": "1", "flow_offloading_hw": "1", "fullcone": "1", "fullcone6": "0" }
+                },
+                "network": {
+                    "@globals[0]": { "packet_steering": "1" }
+                },
+                "ucitrack": {
+                    "dup": { ".type": "turboacc", "init": "turboacc" }
+                }
+            }
+            out = self.run_core_harness(sys_root, store, r'''
+defaults(false);
+apply(false);
+
+let sum = build_summary();
+// 1. ImmortalWrt bool fullcone & auto-discovered BBR loaded via modprobe
+assert(sum.features.fullcone_boolean == true);
+assert(index(sum.features.cca, 'bbr') >= 0);
+assert(sum.status.cca == 'bbr');
+assert(index(commands, 'modprobe tcp_bbr 2>/dev/null') >= 0);
+
+// 2. Honest nftables hardware fallback detection (requested hw=1, but flowtable lacks `flags offload`)
+assert(sum.status.engine == 'flow_offloading');
+assert(sum.status.hw == false && sum.status.hw_requested == true && sum.status.hw_fallback == true);
+assert(length(sum.status.flowtable_devices) == 4);
+assert(sum.status.fullcone == 'nft');
+assert(sum.status.conntrack.count == 120 && sum.status.conntrack.max == 65536);
+
+// 3. Proxy conflict detected (openbox + sing-box + openbox-tun + hw offload)
+assert(sum.environment.proxy_active == true);
+let has_proxy_warn = false;
+let has_fallback_info = false;
+for (let c in sum.conflicts) {
+	if (c.code == 'proxy_hw_offload') has_proxy_warn = true;
+	if (c.code == 'hw_offload_fallback') has_fallback_info = true;
+}
+assert(has_proxy_warn && has_fallback_info);
+
+// 4. Legacy ucitrack duplicate removed
+assert(store.ucitrack.dup == null);
+
+// 5. Apply proxy_compat preset -> disables hw offload, enables all-CPU packet_steering=2 + RFS=128
+let pr = apply_preset_by_id('proxy_compat');
+assert(pr.ok == true);
+assert(store.turboacc.config.fastpath == 'flow_offloading');
+assert(store.turboacc.config.fastpath_fo_hw == '0');
+assert(store.network['@globals[0]'].packet_steering == '2');
+assert(store.network['@globals[0]'].steering_flows == '128');
+assert(index(commands, '/etc/init.d/packet_steering reload >/dev/null 2>&1') >= 0);
+
+// 6. Enable WED -> persists to /etc/modules.d/mt7915e and honestly flags wed_reboot_required
+let wr = validate_and_apply_config({ fastpath: 'flow_offloading', fastpath_fo_hw: true, fastpath_mh_eth_hnat_wed: true, tcpcca: 'bbr' });
+assert(wr.ok == true && wr.wed_reboot_required == true);
+assert(index(read_raw('/etc/modules.d/mt7915e'), 'wed_enable=Y') >= 0);
+
+// 7. Reject invalid config inputs
+assert(validate_and_apply_config({ fastpath: 'evil;id' }).ok == false);
+assert(validate_and_apply_config({ tcpcca: 'nonexistent' }).ok == false);
+assert(validate_and_apply_config({ steering_flows: 99999 }).ok == false);
+
+print('zwrt-turboacc core verified\n');
+''')
+            self.assertIn("zwrt-turboacc core verified", out)
+
+    def test_legacy_chenmozhijin_migration_and_script_compile_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_root = Path(tmp)
+            self.make_immortalwrt_sysroot(sys_root)
+            store = {
+                "turboacc": {
+                    "config": {
+                        "sw_flow": "0",
+                        "hw_flow": "0",
+                        "sfe_flow": "0",
+                        "hw_wed": "0",
+                        "bbr_cca": "0",
+                        "fullcone_nat": "0"
+                    }
+                },
+                "firewall": { "@defaults[0]": { "flow_offloading": "1", "flow_offloading_hw": "1" } },
+                "network": { "@globals[0]": { "packet_steering": "1" } },
+                "ucitrack": {}
+            }
+            out = self.run_core_harness(sys_root, store, r'''
+defaults(false);
+apply(false);
+let cfg = store.turboacc.config;
+assert(cfg.fastpath == 'disabled' && cfg.fastpath_fo_hw == '0' && cfg.fullcone == '0' && cfg.tcpcca == 'cubic');
+assert(cfg.sw_flow == null && cfg.bbr_cca == null);
+print('legacy migration verified\n');
+''')
+            self.assertIn("legacy migration verified", out)
+
+            # Compile-check main.uc & zwrt-turboacc.uc with ucode -c
+            lib_dir = Path(tmp) / "lib/zwrt_turboacc"
+            core_src = (REPO / "root/usr/share/ucode/zwrt_turboacc/core.uc").read_text(encoding="utf-8")
+            core_src = re.sub(r"^import \* as uci from 'uci';$", "", core_src, flags=re.M)
+            write_lf(lib_dir / "core.uc", core_src)
+            for rel in ("root/usr/share/ucode/zwrt_turboacc/main.uc", "root/usr/share/rpcd/ucode/zwrt-turboacc.uc"):
+                cmd = [UCODE, "-c", "-L", f"{Path(tmp) / 'lib'}/*.uc"]
+                if UCODE_LIB_DIR:
+                    cmd += ["-L", f"{UCODE_LIB_DIR}/*.so"]
+                cmd += ["-o", "/dev/null", str(REPO / rel)]
+                res = subprocess.run(cmd, text=True, capture_output=True)
+                self.assertEqual(res.returncode, 0, f"{rel}: {res.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()

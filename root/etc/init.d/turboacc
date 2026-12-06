@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-3.0-only
+#
+# ZWRT TurboACC init script (based on Arthur97172/luci-app-turboacc).
+# Deliberately not USE_PROCD so ucitrack config.change hooks apply UCI saves reliably.
+
+START=90
+STOP=10
+
+ucode_bin="/usr/bin/ucode"
+runner="/usr/share/ucode/zwrt_turboacc/main.uc"
+
+start() {
+	[ -x "$ucode_bin" ] && [ -r "$runner" ] || return 0
+	"$ucode_bin" "$runner" apply
+}
+
+stop() {
+	[ -x "$ucode_bin" ] && [ -r "$runner" ] || return 0
+	"$ucode_bin" "$runner" stop
+}
+
+reload() {
+	[ -x "$ucode_bin" ] && [ -r "$runner" ] || return 0
+	"$ucode_bin" "$runner" apply
+}

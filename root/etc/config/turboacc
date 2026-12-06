@@ -1,0 +1,17 @@
+# ZWRT TurboACC 网络加速配置 (/etc/config/turboacc)
+# 兼容 Arthur97172 与经典 chenmozhijin TurboACC 配置字段，升级自动迁移。
+
+config turboacc 'config'
+	option zwrt_import_firewall '1'
+	option fastpath 'flow_offloading'
+	option fastpath_fo_hw '1'
+	option fastpath_fo_hw_ipv6 '1'
+	option fastpath_fc_br '1'
+	option fastpath_fc_ipv6 '1'
+	option fastpath_mh_eth_hnat '1'
+	option fastpath_mh_eth_hnat_v6 '1'
+	option fastpath_mh_eth_hnat_wed '0'
+	option fullcone '1'
+	option fullcone6 '0'
+	option tcpcca 'bbr'
+	option preset 'custom'

@@ -1,0 +1,40 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-only
+# First-boot / upgrade migration & legacy TurboACC cleanup for ZWRT TurboACC (idempotent).
+
+[ -n "$IPKG_INSTROOT" ] && exit 0
+[ -x /usr/bin/ucode ] || exit 0
+
+# Clean retired legacy Lua / AP-specific competing scripts without wiping user firewall/DNS state.
+rm -f /etc/uci-defaults/luci-turboacc /etc/uci-defaults/90-turboacc
+rm -f /etc/uci-defaults/99-ap3000m-flowoffload /etc/hotplug.d/net/20-ap3000m-net-tune
+rm -f /usr/lib/lua/luci/controller/turboacc.lua
+rm -f /usr/lib/lua/luci/model/cbi/turboacc.lua
+rm -f /usr/lib/lua/luci/view/turboacc/turboacc_status.htm
+rm -f /usr/share/luci/menu.d/luci-app-turboacc.json
+rm -f /usr/share/rpcd/acl.d/luci-app-turboacc.json
+rm -f /usr/share/rpcd/ucode/luci.turboacc
+rm -f /usr/share/ucitrack/luci-app-turboacc.json
+
+if [ -f /etc/sysctl.d/99-ap3000m-tune.conf ]; then
+	sed -i '/^net\.ipv4\.tcp_congestion_control=bbr$/d' /etc/sysctl.d/99-ap3000m-tune.conf
+fi
+
+# Migrate legacy settings (chenmozhijin / Arthur / existing firewall) and initialize defaults once.
+/usr/bin/ucode /usr/share/ucode/zwrt_turboacc/main.uc defaults
+
+/etc/init.d/turboacc enable >/dev/null 2>&1 || true
+/etc/init.d/turboacc start >/dev/null 2>&1 || true
+
+if [ -x /etc/init.d/ucitrack ]; then
+	/etc/init.d/ucitrack restart >/dev/null 2>&1 || true
+fi
+
+if [ -x /etc/init.d/rpcd ]; then
+	/etc/init.d/rpcd reload >/dev/null 2>&1 || true
+fi
+
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null
+rm -rf /tmp/luci-modulecache 2>/dev/null
+
+exit 0
